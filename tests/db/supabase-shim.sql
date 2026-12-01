@@ -34,6 +34,27 @@ as $$
   select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
 $$;
 
+-- Stand-in for Supabase's auth.jwt(). In production it returns the request's real JWT claims. Here
+-- it builds a claims object from the individual request.jwt.claim.* settings the tests use.
+-- public.is_aal2() reads the 'aal' claim. Test convenience: when a test does not set an assurance
+-- level, it defaults to 'aal2' (fully authenticated), so the existing tests keep representing an
+-- authenticator-completed session; a test that wants to check the aal1 case sets
+-- request.jwt.claim.aal to 'aal1' explicitly. This default is test-only and never runs in production.
+create function auth.jwt()
+returns jsonb
+language sql
+stable
+as $$
+  select coalesce(
+    nullif(current_setting('request.jwt.claims', true), '')::jsonb,
+    jsonb_strip_nulls(jsonb_build_object(
+      'sub', nullif(current_setting('request.jwt.claim.sub', true), ''),
+      'aal', coalesce(nullif(current_setting('request.jwt.claim.aal', true), ''), 'aal2')
+    ))
+  )
+$$;
+
 grant usage on schema auth to anon, authenticated, service_role;
 grant usage on schema public to anon, authenticated, service_role;
 grant execute on function auth.uid() to anon, authenticated, service_role;
+grant execute on function auth.jwt() to anon, authenticated, service_role;
