@@ -5,8 +5,9 @@ import { MODEL_SETTINGS, ROUTE_TAG, askModel } from "@/lib/ai/model-call";
 import { supabaseConfig } from "@/lib/supabase/config";
 
 // The AI first pass for a whole batch, run in the background as a Vercel Workflow (US-03, P-1,
-// ADR-0018). Each record is one step, run ten at a time. Steps have no sign-in: they act through
-// the run's key, which works only for this run, while it is running, until it expires.
+// ADR-0018). Each record is one step, run ten at a time. Steps run server-side with the secret key
+// (ADR-0021), because only the service principal may write proposals; each call still carries the
+// run's key, which works only for this run, while it is running, until it expires.
 //
 // Only ids, the run key and short status words pass between steps, because Vercel stores step
 // inputs and outputs. Titles, abstracts and model replies go straight between the database and the
@@ -67,11 +68,15 @@ function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason);
 }
 
-// A Supabase client with no sign-in. It can only call the run-key functions (ADR-0018).
+// A server-side client with the secret key, used only by these background steps (ADR-0021). Writing
+// proposals requires the service principal so that no user session can forge them (finding F-08).
+// Each step still passes the run's key, which scopes it to one run while it runs (ADR-0018). The key
+// is read from the environment at call time; it is never a step input and never reaches the browser.
 function runClient() {
   const config = supabaseConfig();
-  if (!config) throw new FatalError("The Supabase settings are missing.");
-  return createClient(config.url, config.publishableKey, {
+  const secretKey = process.env.SUPABASE_SECRET_KEY;
+  if (!config || !secretKey) throw new FatalError("The Supabase settings are missing.");
+  return createClient(config.url, secretKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 }
