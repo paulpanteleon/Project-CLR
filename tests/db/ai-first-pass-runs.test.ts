@@ -47,9 +47,19 @@ async function asUser<T>(userId: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
-// No sign-in, as in a background step.
+// No sign-in (used to show anon is refused).
 async function asAnon<T>(fn: () => Promise<T>): Promise<T> {
   await db.exec("set role anon");
+  try {
+    return await fn();
+  } finally {
+    await db.exec("reset role");
+  }
+}
+
+// The server-side service principal, as the background steps now call the run functions (ADR-0021).
+async function asService<T>(fn: () => Promise<T>): Promise<T> {
+  await db.exec("set role service_role");
   try {
     return await fn();
   } finally {
@@ -71,7 +81,7 @@ async function startRun(userId: string, batchId: string, model: string, key: str
 
 async function storeProposal(runId: string, key: string, pmid: string, status = "proposed") {
   const proposed = status === "proposed";
-  const { rows } = await asAnon(() =>
+  const { rows } = await asService(() =>
     db.query<{ r: string }>(
       "select public.store_ai_run_proposal($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) as r",
       [
@@ -96,7 +106,7 @@ async function storeProposal(runId: string, key: string, pmid: string, status = 
 }
 
 async function pending(runId: string, key: string) {
-  const { rows } = await asAnon(() =>
+  const { rows } = await asService(() =>
     db.query<{ pmid: string }>("select public.ai_run_pending_records($1, $2) as pmid", [runId, key]),
   );
   return rows.map((row) => row.pmid);
@@ -204,7 +214,7 @@ describe("a run and its key", () => {
   });
 
   it("gives a step the criteria and the record, but only with the right key", async () => {
-    const { rows } = await asAnon(() =>
+    const { rows } = await asService(() =>
       db.query<{ item: { criteria: { reviewTopic: string; reasons: unknown[] }; record: { title: string } } | null }>(
         "select public.ai_run_work_item($1, $2, $3) as item",
         [runId, key, PMID_1],
@@ -214,7 +224,7 @@ describe("a run and its key", () => {
     expect(rows[0].item?.criteria.reasons).toHaveLength(2);
     expect(rows[0].item?.record.title).toBe("First record");
 
-    const wrong = await asAnon(() =>
+    const wrong = await asService(() =>
       db.query<{ item: unknown }>("select public.ai_run_work_item($1, $2, $3) as item", [runId, "wrong", PMID_1]),
     );
     expect(wrong.rows[0].item).toBeNull();
@@ -239,7 +249,7 @@ describe("a run and its key", () => {
 
   it("counts an unreadable reply and a failure separately", async () => {
     expect(await storeProposal(runId, key, PMID_2, "invalid")).toBe("ok");
-    const { rows } = await asAnon(() =>
+    const { rows } = await asService(() =>
       db.query<{ r: string }>("select public.record_ai_run_failure($1, $2, $3) as r", [runId, key, "PMID 0: timeout"]),
     );
     expect(rows[0].r).toBe("ok");
@@ -247,7 +257,7 @@ describe("a run and its key", () => {
   });
 
   it("ends the run and clears the key, so the key stops working", async () => {
-    const { rows } = await asAnon(() =>
+    const { rows } = await asService(() =>
       db.query<{ r: string }>("select public.finish_ai_run($1, $2, false, null) as r", [runId, key]),
     );
     expect(rows[0].r).toBe("ok");
@@ -303,5 +313,103 @@ describe("ai_runs access", () => {
       asUser(WRITER, () => db.query("update public.ai_runs set status = 'finished' where batch_id = $1", [BATCH])),
     ).rejects.toThrow(/permission denied/);
     await expect(asAnon(() => db.query("select id from public.ai_runs"))).rejects.toThrow(/permission denied/);
+  });
+});
+
+// Finding F-08 / ADR-0021: only the service principal may write proposals or drive run steps.
+describe("only the server pipeline may write proposals", () => {
+  const args = [
+    "10000000-0000-0000-0000-000000000099",
+    "key",
+    PMID_1,
+    JSON.stringify({ max_tokens: 400 }),
+    "{}",
+    "proposed",
+    "exclude",
+    "R-TOPIC-OUT",
+    "Off topic.",
+    "Amazon Bedrock",
+    ROUTE,
+    true,
+    "global",
+    "gen-x",
+  ];
+  const call =
+    "select public.store_ai_run_proposal($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)";
+
+  it("refuses store_ai_run_proposal for a signed-in reviewer and for anon", async () => {
+    await expect(asUser(WRITER, () => db.query(call, args))).rejects.toThrow(/permission denied/);
+    await expect(asAnon(() => db.query(call, args))).rejects.toThrow(/permission denied/);
+  });
+
+  it("refuses the other run-step functions for a signed-in user and for anon", async () => {
+    for (const run of [asUser.bind(null, WRITER), asAnon]) {
+      await expect(
+        (run as <T>(fn: () => Promise<T>) => Promise<T>)(() =>
+          db.query("select public.ai_run_pending_records($1, $2)", [BATCH, "key"]),
+        ),
+      ).rejects.toThrow(/permission denied/);
+      await expect(
+        (run as <T>(fn: () => Promise<T>) => Promise<T>)(() =>
+          db.query("select public.ai_run_work_item($1, $2, $3)", [BATCH, "key", PMID_1]),
+        ),
+      ).rejects.toThrow(/permission denied/);
+    }
+  });
+
+  it("no longer exposes the direct store_ai_proposal function at all", async () => {
+    const { rows } = await db.query<{ n: number }>(
+      "select count(*)::int as n from pg_proc where proname = 'store_ai_proposal'",
+    );
+    expect(rows[0].n).toBe(0);
+  });
+});
+
+// The ai_proposals table still enforces its reproducibility rules on the live (run) path.
+describe("the proposal table enforces the pinned route, zero retention and valid reasons", () => {
+  const MODEL3 = "anthropic/constraint-check";
+  const key = "constraint-run-key";
+  let runId: string;
+
+  beforeAll(async () => {
+    const started = await startRun(WRITER, BATCH, MODEL3, key);
+    expect(started.result).toBe("ok");
+    runId = started.run_id!;
+  });
+
+  function storeRaw(over: { route?: string; zdr?: boolean; reason?: string; pmid?: string }) {
+    return asService(() =>
+      db.query<{ r: string }>(
+        "select public.store_ai_run_proposal($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) as r",
+        [
+          runId,
+          key,
+          over.pmid ?? PMID_1,
+          JSON.stringify({ max_tokens: 400 }),
+          "{}",
+          "proposed",
+          "exclude",
+          over.reason ?? "R-TOPIC-OUT",
+          "Off topic.",
+          "Amazon Bedrock",
+          over.route ?? ROUTE,
+          over.zdr ?? true,
+          "global",
+          `gen-${over.pmid ?? PMID_1}`,
+        ],
+      ),
+    );
+  }
+
+  it("refuses a route other than the pinned one", async () => {
+    await expect(storeRaw({ route: "google-vertex/us" })).rejects.toThrow(/route_tag/);
+  });
+
+  it("refuses a proposal that did not use zero retention", async () => {
+    await expect(storeRaw({ zdr: false })).rejects.toThrow(/zdr_enforced/);
+  });
+
+  it("refuses a reason that is not in the batch's criteria version", async () => {
+    await expect(storeRaw({ reason: "R-NOT-REAL" })).rejects.toThrow(/ai_proposals_reason_from_version/);
   });
 });
